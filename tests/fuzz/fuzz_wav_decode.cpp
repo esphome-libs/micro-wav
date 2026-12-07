@@ -18,10 +18,11 @@
 // knob is therefore a single replay bit. The interesting per-call dimensions
 // are instead the INPUT chunk size and the OUTPUT buffer size, both of which the
 // caller owns and both of which the harness varies on every decode():
-//   - small input chunks split a single sample across calls, exercising the
-//     4-byte partial-sample accumulator (buf_);
-//   - small output buffers cap how many samples fit, exercising the output-avail
-//     clamp and the multi-call drain of one input chunk.
+//   - small input chunks split a frame across calls, exercising the
+//     retain-the-remainder path (a sub-frame remainder is left unconsumed and
+//     re-presented, with more bytes, on the next call);
+//   - small output buffers cap how many whole frames fit, exercising the
+//     whole-frame output clamp and the multi-call drain of one input chunk.
 // These control bytes are consumed from the TAIL of the input (via
 // FuzzedDataProvider) so the front stays an intact WAV payload, while a small
 // set of Tier 1 structural invariants is asserted on every decode (see the
@@ -94,11 +95,10 @@ static void run_decode_pass(WAVDecoder& decoder, const std::vector<uint8_t>& pay
     size_t ctrl_idx = 0;
     size_t iterations = 0;
 
-    // A consuming iteration advances `offset` by >= 1 byte, so payload size bounds
-    // those. One extra non-advancing iteration can occur per consuming one: when a
-    // prior call left a sample buffered exactly full, the next decode() flushes it
-    // (decoded > 0, consumed == 0) before processing new input. The *2 covers that
-    // pairing; the constant covers header staging. Either way iterations is finite.
+    // Every decode() either advances `offset` (consumes input) or trips the
+    // forward-progress guard below, which breaks the loop, so payload size bounds
+    // the iteration count. The generous multiplier and constant leave margin for
+    // header staging. Either way iterations is finite.
     const size_t max_iterations = payload.size() * 2 + 4096;
 
     while (offset < payload.size() && iterations < max_iterations) {
@@ -114,14 +114,16 @@ static void run_decode_pass(WAVDecoder& decoder, const std::vector<uint8_t>& pay
         }
 
         // Derive an output buffer size from the next control byte, but never below
-        // one full output sample once the header is known, so the decode always
-        // makes forward progress (the null/too-small guard is covered separately in
-        // the standalone torture battery). Allocated exactly so an over-write lands
-        // in ASan's red zone.
+        // one full output frame (num_channels * bytes_per_output_sample) once the
+        // header is known, so the decode always makes forward progress (the
+        // null/too-small guard is covered separately in the standalone torture
+        // battery). Allocated exactly so an over-write lands in ASan's red zone.
         const uint8_t os_byte = ctrl[ctrl_idx++ % ctrl.size()];
         size_t out_size = ctrl_to_size(os_byte);
         const size_t min_out =
-            decoder.is_header_ready() ? decoder.get_bytes_per_output_sample() : 1;
+            decoder.is_header_ready()
+                ? static_cast<size_t>(decoder.get_channels()) * decoder.get_bytes_per_output_sample()
+                : 1;
         if (out_size < min_out) {
             out_size = min_out;
         }
@@ -150,7 +152,8 @@ static void run_decode_pass(WAVDecoder& decoder, const std::vector<uint8_t>& pay
             // A valid header always resolves a positive channel count, a positive
             // sample rate, and a recognized format. The decoder errors out
             // otherwise rather than reporting the header ready.
-            if (decoder.get_channels() == 0 || decoder.get_sample_rate() == 0) {
+            const size_t channels = decoder.get_channels();
+            if (channels == 0 || decoder.get_sample_rate() == 0) {
                 std::abort();
             }
             if (decoder.get_audio_format() == micro_wav::WAV_FORMAT_UNKNOWN) {
@@ -161,6 +164,19 @@ static void run_decode_pass(WAVDecoder& decoder, const std::vector<uint8_t>& pay
             // division form (bps >= 1, checked above) so a corrupt `decoded` from
             // a decoder bug can't overflow the product and slip past the check.
             if (decoded > out_size / bps) {
+                std::abort();
+            }
+            // Whole-frame output: the sample count written must be a multiple of
+            // the channel count on every call.
+            if (decoded % channels != 0) {
+                std::abort();
+            }
+            // Fill rule: SUCCESS yields at least one whole frame; NEED_MORE_DATA
+            // never leaves output pending (it writes nothing).
+            if (result == micro_wav::WAV_DECODER_SUCCESS && decoded < channels) {
+                std::abort();
+            }
+            if (result == micro_wav::WAV_DECODER_NEED_MORE_DATA && decoded != 0) {
                 std::abort();
             }
         }
