@@ -54,7 +54,7 @@ enum WAVDecoderResult : int8_t {
     WAV_DECODER_ERROR_FAILED = -4,              // Structural error (e.g., fmt chunk too small)
     WAV_DECODER_ERROR_UNSUPPORTED = -3,         // Audio format or bit depth not supported
     WAV_DECODER_WARNING_INVALID_INPUT = -2,     // Input pointer null with non-zero length
-    WAV_DECODER_WARNING_OUTPUT_TOO_SMALL = -1,  // Output buffer null or too small for one sample
+    WAV_DECODER_WARNING_OUTPUT_TOO_SMALL = -1,  // Output buffer null or too small for one frame
 };
 
 /// @brief Audio format tags recognized by the decoder
@@ -128,19 +128,42 @@ public:
     /// The output buffer is ignored during header parsing, so it is safe to pass
     /// the same buffer throughout.
     ///
-    /// @param input Pointer to input data buffer
+    /// Output is always whole frames (one sample per channel). The minimum output
+    /// buffer is one frame: get_channels() * get_bytes_per_output_sample() bytes.
+    /// A smaller buffer returns WAV_DECODER_WARNING_OUTPUT_TOO_SMALL and consumes
+    /// nothing. A call writes as many whole frames as the input, the output buffer
+    /// and the remaining data allow; since WAV has no codec frame, only those three
+    /// limit it. Nothing is buffered internally between calls.
+    ///
+    /// Because only whole frames are written, decode() consumes only whole frames
+    /// of input. A trailing sub-frame remainder is left unconsumed: advance the
+    /// input by bytes_consumed and re-present the remainder, with more bytes, on
+    /// the next call. Byte-by-byte input therefore works as long as the caller
+    /// retains unconsumed bytes (a growing window or ring buffer); a frame simply
+    /// is not emitted until all of its bytes have arrived. A caller feeding buffers
+    /// that already hold whole frames never has a remainder.
+    ///
+    /// A null input with input_len 0 is valid and means "no new bytes this call":
+    /// it returns WAV_DECODER_END_OF_STREAM once less than one frame of data
+    /// remains, otherwise WAV_DECODER_NEED_MORE_DATA. A null input with a non-zero
+    /// length is an error (WAV_DECODER_WARNING_INVALID_INPUT). A trailing partial
+    /// frame at the end of the data chunk is truncated and discarded.
+    ///
+    /// @param input Pointer to input data buffer (may be null only when input_len is 0)
     /// @param input_len Number of bytes available in input buffer
     /// @param output Pointer to output buffer for decoded PCM samples
     /// @param output_size_bytes Size of the output buffer in bytes
-    /// @param bytes_consumed [out] Number of input bytes consumed by this call
+    /// @param bytes_consumed [out] Number of input bytes consumed by this call (always
+    ///        a whole number of frames during audio decoding)
     /// @param samples_decoded [out] Number of samples written to the output buffer this call.
     ///        This is the total count of interleaved samples across all channels
-    ///        (i.e. frames * channels), not a per-channel frame count. Each output sample
-    ///        occupies get_bytes_per_output_sample() bytes.
+    ///        (i.e. frames * channels), not a per-channel frame count, and is always a
+    ///        multiple of get_channels(). Each output sample occupies
+    ///        get_bytes_per_output_sample() bytes.
     /// @return WAV_DECODER_HEADER_READY when header is complete (accessors now valid)
     ///         WAV_DECODER_SUCCESS when audio samples were decoded
-    ///         WAV_DECODER_NEED_MORE_DATA when more input is needed
-    ///         WAV_DECODER_END_OF_STREAM when all audio data is consumed
+    ///         WAV_DECODER_NEED_MORE_DATA when more input is needed (nothing pending)
+    ///         WAV_DECODER_END_OF_STREAM when all whole frames of data are consumed
     ///         Negative error code on failure
     MICRO_WAV_NODISCARD
     WAVDecoderResult decode(const uint8_t* input, size_t input_len, uint8_t* output,
