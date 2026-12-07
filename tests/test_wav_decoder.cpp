@@ -449,21 +449,37 @@ static bool test_decode_streaming() {
     CHECK(result == WAV_DECODER_HEADER_READY, "header ready after streaming");
     CHECK(decoder.get_bits_per_sample() == 16, "output bps = 16");
 
-    // Audio phase: feed byte by byte
+    // Audio phase: reveal one byte at a time, retaining any unconsumed remainder.
+    // A 16-bit mono frame is 2 bytes, so the decoder emits a frame only once both
+    // bytes have been revealed; until then it consumes nothing (whole-frame output,
+    // no internal buffering). The caller therefore keeps unconsumed bytes and feeds
+    // a growing window -- the Phase-1 byte-by-byte contract.
     uint8_t output[6];
     size_t total = 0;
-    while (pos < len) {
+    size_t supplied = pos;  // bytes revealed so far (header bytes already consumed)
+    while (true) {
+        if (supplied < len) {
+            ++supplied;  // reveal one more byte
+        }
         size_t consumed = 0;
         size_t decoded = 0;
-        result = decoder.decode(data + pos, 1, output + total * 2, sizeof(output) - total * 2,
-                                consumed, decoded);
+        size_t in_len = supplied - pos;
+        if (in_len == 0) {
+            result = decoder.decode(nullptr, 0, output + total * 2, sizeof(output) - total * 2,
+                                    consumed, decoded);
+        } else {
+            result = decoder.decode(data + pos, in_len, output + total * 2,
+                                    sizeof(output) - total * 2, consumed, decoded);
+        }
         pos += consumed;
         total += decoded;
         if (result == WAV_DECODER_END_OF_STREAM) {
             break;
         }
+        if (supplied == len && consumed == 0 && decoded == 0) {
+            break;
+        }
     }
-    // With byte-by-byte feeding of 16-bit samples, we only get a full sample every 2 bytes
     CHECK(total == 3, "3 samples decoded via streaming");
     CHECK(output[0] == 0x00 && output[1] == 0x00, "stream sample 0");
     CHECK(output[2] == 0xFF && output[3] == 0x7F, "stream sample 1");
@@ -832,6 +848,299 @@ static bool test_data_chunk_size_zero_counter_replenished() {
 }
 
 // ============================================================================
+// Small-buffer / whole-frame partial-output tests
+//
+// Partial output guarantees: the minimum output buffer is one frame
+// (num_channels * bytes_per_output_sample); every call's output is a whole
+// number of frames; and output is byte-identical regardless of output buffer
+// size or input chunking. These cover every format across mono/stereo/multi-
+// channel, output buffers of 1/7/100 frames, and input fed whole, in 37-byte
+// chunks, and one byte at a time. The one-byte and 37-byte feeders reveal input
+// incrementally while retaining any unconsumed remainder (the byte-by-byte
+// contract: the decoder leaves a sub-frame remainder unconsumed and the caller
+// re-presents it with more bytes).
+// ============================================================================
+
+// Fixed scratch sizes, derived from the widest FORMAT_CASES geometry (at most 4
+// channels, at most 4 bytes per sample), so the suite needs no STL containers.
+static const uint32_t TEST_SAMPLE_RATE_HZ = 16000;
+static const size_t FRAMES_PER_CASE = 10;       // whole frames of audio per case
+static const size_t PARTIAL_WHOLE_FRAMES = 5;    // whole frames before a truncated tail
+static const size_t WAV_HEADER_BYTES = 44;       // standard RIFF + fmt + data header
+static const size_t FMT_CHUNK_SIZE = 16;         // standard fmt chunk body
+static const size_t REVEAL_CHUNK_BYTES = 37;     // mid-size streaming granularity
+static const size_t MAX_CHANNELS = 4;
+static const size_t MAX_BYTES_PER_SAMPLE = 4;
+static const size_t MAX_FRAME_BYTES = MAX_CHANNELS * MAX_BYTES_PER_SAMPLE;
+static const size_t MAX_AUDIO_BYTES = (FRAMES_PER_CASE + 1) * MAX_FRAME_BYTES;
+static const size_t MAX_WAV_BYTES = WAV_HEADER_BYTES + MAX_AUDIO_BYTES;
+static const size_t MAX_OUT_FRAMES = 100;        // largest output buffer tested
+static const size_t MAX_OUT_BYTES = MAX_OUT_FRAMES * MAX_FRAME_BYTES;
+static const size_t MAX_RESULT_BYTES = FRAMES_PER_CASE * MAX_FRAME_BYTES;
+
+static size_t input_bps_for(uint16_t fmt, uint16_t bits) {
+    if (fmt == WAV_FORMAT_ALAW || fmt == WAV_FORMAT_MULAW) {
+        return 1;
+    }
+    if (fmt == WAV_FORMAT_IEEE_FLOAT) {
+        return 4;
+    }
+    return bits / 8U;  // PCM
+}
+
+static size_t output_bps_for(uint16_t fmt, uint16_t bits) {
+    if (fmt == WAV_FORMAT_ALAW || fmt == WAV_FORMAT_MULAW) {
+        return 2;  // decoded to 16-bit PCM
+    }
+    if (fmt == WAV_FORMAT_IEEE_FLOAT) {
+        return 4;  // decoded to 32-bit PCM
+    }
+    return bits / 8U;
+}
+
+static size_t wr_u16(uint8_t* p, uint16_t x) {
+    p[0] = static_cast<uint8_t>(x & 0xFF);
+    p[1] = static_cast<uint8_t>((x >> 8) & 0xFF);
+    return 2;
+}
+
+static size_t wr_u32(uint8_t* p, uint32_t x) {
+    p[0] = static_cast<uint8_t>(x & 0xFF);
+    p[1] = static_cast<uint8_t>((x >> 8) & 0xFF);
+    p[2] = static_cast<uint8_t>((x >> 16) & 0xFF);
+    p[3] = static_cast<uint8_t>((x >> 24) & 0xFF);
+    return 4;
+}
+
+// Writes a 4-character RIFF tag (no NUL), returning its length.
+static size_t wr_tag(uint8_t* p, const char* tag) {
+    p[0] = static_cast<uint8_t>(tag[0]);
+    p[1] = static_cast<uint8_t>(tag[1]);
+    p[2] = static_cast<uint8_t>(tag[2]);
+    p[3] = static_cast<uint8_t>(tag[3]);
+    return 4;
+}
+
+// Build a minimal standard WAV around `audio` into out[] (>= MAX_WAV_BYTES) and
+// return its length. With sentinel_size the data chunk size field is written as 0
+// (the unknown-length streaming sentinel).
+static size_t make_wav(uint16_t fmt, uint16_t channels, uint16_t bits, const uint8_t* audio,
+                       size_t audio_len, bool sentinel_size, uint8_t* out) {
+    const size_t in_bps = input_bps_for(fmt, bits);
+    const uint16_t block_align = static_cast<uint16_t>(static_cast<size_t>(channels) * in_bps);
+    const uint32_t byte_rate = TEST_SAMPLE_RATE_HZ * static_cast<uint32_t>(block_align);
+    const uint32_t data_size = sentinel_size ? 0U : static_cast<uint32_t>(audio_len);
+
+    size_t n = 0;
+    n += wr_tag(out + n, "RIFF");
+    // RIFF size covers everything after its own 8-byte tag+size: here 36 + data.
+    n += wr_u32(out + n, static_cast<uint32_t>(WAV_HEADER_BYTES - 8 + audio_len));
+    n += wr_tag(out + n, "WAVE");
+    n += wr_tag(out + n, "fmt ");
+    n += wr_u32(out + n, static_cast<uint32_t>(FMT_CHUNK_SIZE));
+    n += wr_u16(out + n, fmt);
+    n += wr_u16(out + n, channels);
+    n += wr_u32(out + n, TEST_SAMPLE_RATE_HZ);
+    n += wr_u32(out + n, byte_rate);
+    n += wr_u16(out + n, block_align);
+    n += wr_u16(out + n, bits);
+    n += wr_tag(out + n, "data");
+    n += wr_u32(out + n, data_size);
+    if (audio_len > 0) {
+        memcpy(out + n, audio, audio_len);
+    }
+    n += audio_len;
+    return n;
+}
+
+// Drive decode() over `wav`: header phase, then audio. The output buffer holds
+// out_frames frames. Input is revealed `reveal` bytes per step (reveal >= wav_len
+// means the whole buffer at once), retaining any unconsumed remainder across
+// calls. Appends decoded output into result[] (>= MAX_RESULT_BYTES) and returns
+// its length; sets ok=false if any call broke the whole-frame or fit invariants.
+static size_t streamed_decode(const uint8_t* wav, size_t wav_len, uint16_t channels,
+                              size_t out_bps, size_t out_frames, size_t reveal, uint8_t* result,
+                              bool& ok) {
+    ok = true;
+    WAVDecoder dec;
+    const size_t ch = channels;
+    const size_t frame_out = ch * out_bps;
+    const size_t out_size = out_frames * frame_out;
+    uint8_t out_buf[MAX_OUT_BYTES];
+    size_t result_len = 0;
+    size_t pos = 0;       // bytes fully consumed
+    size_t supplied = 0;  // bytes revealed so far
+    bool header_ready = false;
+    const size_t guard_max = wav_len * 4 + 4096;
+
+    for (size_t guard = 0; guard < guard_max; ++guard) {
+        if (supplied < wav_len) {
+            supplied = (reveal >= wav_len - supplied) ? wav_len : supplied + reveal;
+        }
+        const size_t in_len = supplied - pos;
+        size_t consumed = 0;
+        size_t decoded = 0;
+        WAVDecoderResult r = WAV_DECODER_NEED_MORE_DATA;
+        if (in_len == 0) {
+            // Nothing new to reveal: feed a null input to drain / confirm status.
+            r = dec.decode(nullptr, 0, out_buf, out_size, consumed, decoded);
+        } else {
+            r = dec.decode(wav + pos, in_len, out_buf, out_size, consumed, decoded);
+        }
+        pos += consumed;
+
+        if (r == WAV_DECODER_HEADER_READY) {
+            header_ready = true;
+            continue;
+        }
+        if (header_ready && decoded > 0) {
+            if (decoded % ch != 0) {  // must be a whole number of frames
+                ok = false;
+                return result_len;
+            }
+            if (decoded > out_frames * ch) {  // must fit the buffer
+                ok = false;
+                return result_len;
+            }
+            memcpy(result + result_len, out_buf, decoded * out_bps);
+            result_len += decoded * out_bps;
+        }
+        if (r == WAV_DECODER_END_OF_STREAM) {
+            break;
+        }
+        if (r < 0) {
+            ok = false;
+            return result_len;
+        }
+        // Input exhausted and no progress (e.g. a truncated final frame, or an
+        // unknown-length stream that never signals END_OF_STREAM): the caller
+        // stops feeding.
+        if (supplied == wav_len && consumed == 0 && decoded == 0) {
+            break;
+        }
+    }
+    return result_len;
+}
+
+struct FormatCase {
+    const char* name;
+    uint16_t fmt;
+    uint16_t channels;
+    uint16_t bits;
+};
+
+static const FormatCase FORMAT_CASES[] = {
+    {"pcm8_mono", WAV_FORMAT_PCM, 1, 8},       {"pcm8_stereo", WAV_FORMAT_PCM, 2, 8},
+    {"pcm8_4ch", WAV_FORMAT_PCM, 4, 8},        {"pcm16_mono", WAV_FORMAT_PCM, 1, 16},
+    {"pcm16_stereo", WAV_FORMAT_PCM, 2, 16},   {"pcm16_3ch", WAV_FORMAT_PCM, 3, 16},
+    {"pcm24_mono", WAV_FORMAT_PCM, 1, 24},     {"pcm24_stereo", WAV_FORMAT_PCM, 2, 24},
+    {"pcm32_mono", WAV_FORMAT_PCM, 1, 32},     {"pcm32_stereo", WAV_FORMAT_PCM, 2, 32},
+    {"float_mono", WAV_FORMAT_IEEE_FLOAT, 1, 32},
+    {"float_stereo", WAV_FORMAT_IEEE_FLOAT, 2, 32},
+    {"alaw_mono", WAV_FORMAT_ALAW, 1, 8},      {"alaw_stereo", WAV_FORMAT_ALAW, 2, 8},
+    {"alaw_4ch", WAV_FORMAT_ALAW, 4, 8},       {"mulaw_mono", WAV_FORMAT_MULAW, 1, 8},
+    {"mulaw_stereo", WAV_FORMAT_MULAW, 2, 8},
+};
+
+// Decode `audio_frames` whole frames plus `extra_bytes` trailing bytes of a
+// format, at output buffers of 1/7/100 frames and input fed whole / in 37-byte
+// chunks / one byte at a time, and verify every result is byte-identical to a
+// whole-buffer, whole-input reference. The reference also fixes the expected
+// output length: whole_frames frames (any trailing partial frame is discarded).
+static bool run_small_buffer_case(const FormatCase& tc, size_t audio_frames, size_t extra_bytes,
+                                  bool sentinel) {
+    const char* tag = sentinel ? " (sentinel)" : "";
+    const size_t in_bps = input_bps_for(tc.fmt, tc.bits);
+    const size_t out_bps = output_bps_for(tc.fmt, tc.bits);
+    const size_t frame_in = static_cast<size_t>(tc.channels) * in_bps;
+    const size_t audio_len = audio_frames * frame_in + extra_bytes;
+    const size_t whole_frames = audio_len / frame_in;
+
+    uint8_t audio[MAX_AUDIO_BYTES];
+    for (size_t i = 0; i < audio_len; ++i) {
+        audio[i] = static_cast<uint8_t>(i & 0xFFU);  // deterministic
+    }
+    uint8_t wav[MAX_WAV_BYTES];
+    const size_t wav_len = make_wav(tc.fmt, tc.channels, tc.bits, audio, audio_len, sentinel, wav);
+
+    // Reference: one call, a buffer that holds every frame, whole input.
+    uint8_t ref[MAX_RESULT_BYTES];
+    bool ok = false;
+    const size_t ref_len =
+        streamed_decode(wav, wav_len, tc.channels, out_bps, whole_frames + 1, wav_len, ref, ok);
+    if (!ok) {
+        fprintf(stderr, "  FAIL: %s%s reference decode invariant\n", tc.name, tag);
+        return false;
+    }
+    const size_t expected_len = whole_frames * static_cast<size_t>(tc.channels) * out_bps;
+    if (ref_len != expected_len) {
+        fprintf(stderr, "  FAIL: %s%s reference size %zu, expected %zu\n", tc.name, tag, ref_len,
+                expected_len);
+        return false;
+    }
+
+    const size_t caps[] = {1, 7, MAX_OUT_FRAMES};
+    const size_t reveals[] = {wav_len, REVEAL_CHUNK_BYTES, 1};
+    for (size_t cap : caps) {
+        for (size_t reveal : reveals) {
+            uint8_t cur[MAX_RESULT_BYTES];
+            bool ok2 = false;
+            const size_t cur_len =
+                streamed_decode(wav, wav_len, tc.channels, out_bps, cap, reveal, cur, ok2);
+            if (!ok2) {
+                fprintf(stderr, "  FAIL: %s%s cap=%zu reveal=%zu whole-frame/fit invariant\n",
+                        tc.name, tag, cap, reveal);
+                return false;
+            }
+            if (cur_len != ref_len || memcmp(cur, ref, ref_len) != 0) {
+                fprintf(stderr, "  FAIL: %s%s cap=%zu reveal=%zu output differs from reference\n",
+                        tc.name, tag, cap, reveal);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static bool test_small_buffer_all_formats() {
+    for (const auto& tc : FORMAT_CASES) {
+        // FRAMES_PER_CASE whole frames: exceeds the 1- and 7-frame buffers,
+        // exercising multi-call drains, and fits within the 100-frame buffer.
+        if (!run_small_buffer_case(tc, FRAMES_PER_CASE, 0, /*sentinel=*/false)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Data that ends partway through a frame: the trailing partial frame is
+// truncated (never output), for every output size and chunking.
+static bool test_small_buffer_partial_final_frame() {
+    for (const auto& tc : FORMAT_CASES) {
+        const size_t frame_in = static_cast<size_t>(tc.channels) * input_bps_for(tc.fmt, tc.bits);
+        if (frame_in == 1) {
+            continue;  // a 1-byte frame cannot end partway through
+        }
+        // A partial frame one byte short of complete follows the whole frames.
+        if (!run_small_buffer_case(tc, PARTIAL_WHOLE_FRAMES, frame_in - 1, /*sentinel=*/false)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Unknown-length data chunk (size field 0, normalized to UINT32_MAX): output
+// must be the same whole frames as a known-length decode of the same audio.
+static bool test_small_buffer_unknown_length() {
+    for (const auto& tc : FORMAT_CASES) {
+        if (!run_small_buffer_case(tc, FRAMES_PER_CASE, 0, /*sentinel=*/true)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// ============================================================================
 // main
 // ============================================================================
 
@@ -877,6 +1186,11 @@ int main() {
     RUN_TEST(test_incomplete_data);
     RUN_TEST(test_data_chunk_size_zero_streams);
     RUN_TEST(test_data_chunk_size_zero_counter_replenished);
+
+    printf("\n=== Small-buffer / whole-frame tests ===\n");
+    RUN_TEST(test_small_buffer_all_formats);
+    RUN_TEST(test_small_buffer_partial_final_frame);
+    RUN_TEST(test_small_buffer_unknown_length);
 
     printf("\n%d/%d tests passed\n", tests_passed, tests_run);
     return tests_passed == tests_run ? EXIT_SUCCESS : EXIT_FAILURE;
