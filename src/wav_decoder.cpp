@@ -128,15 +128,11 @@ static int32_t decode_float_to_int32(const uint8_t* bytes) {
     return static_cast<int32_t>(scaled);
 }
 
-static void convert_sample(WAVAudioFormat fmt, uint8_t bytes_per_input, const uint8_t* src,
-                           uint8_t* dst) {
+// Converts one input sample of an expanding format to its output sample.
+// PCM is not handled here: >= 16-bit PCM is a straight byte copy done in bulk
+// by decode(), and 8-bit PCM's unsigned->signed flip is a batch XOR there.
+static void convert_sample(WAVAudioFormat fmt, const uint8_t* src, uint8_t* dst) {
     switch (fmt) {
-        case WAV_FORMAT_PCM:
-            // PCM needs no conversion; copy the completed partial sample through.
-            // 8-bit PCM never reaches here: a 1-byte sample is atomic, so it is never
-            // buffered as partial. Its unsigned->signed conversion is done inline in decode().
-            memcpy(dst, src, bytes_per_input);
-            break;
         case WAV_FORMAT_ALAW: {
             int16_t sample = decode_alaw_sample(src[0]);
             uint16_t u = static_cast<uint16_t>(sample);
@@ -165,6 +161,27 @@ static void convert_sample(WAVAudioFormat fmt, uint8_t bytes_per_input, const ui
     }
 }
 
+// Converts `frames` whole frames of interleaved input (num_channels samples each)
+// to output. >= 16-bit PCM is one bulk copy; 8-bit PCM is a batch unsigned->signed
+// XOR; the expanding formats go sample by sample through convert_sample().
+static void write_frames(WAVAudioFormat fmt, uint16_t num_channels, uint8_t bytes_per_input_sample,
+                         uint8_t bytes_per_output_sample, const uint8_t* src, uint8_t* dst,
+                         size_t frames) {
+    const size_t samples = frames * num_channels;
+    if (fmt == WAV_FORMAT_PCM && bytes_per_input_sample > 1) {
+        memcpy(dst, src, samples * bytes_per_input_sample);
+    } else if (fmt == WAV_FORMAT_PCM) {
+        for (size_t i = 0; i < samples; ++i) {
+            dst[i] = src[i] ^ PCM8_SIGN_BIT;
+        }
+    } else {
+        for (size_t i = 0; i < samples; ++i) {
+            convert_sample(fmt, src + i * bytes_per_input_sample,
+                           dst + i * bytes_per_output_sample);
+        }
+    }
+}
+
 // ============================================================================
 // Lifecycle
 // ============================================================================
@@ -182,6 +199,7 @@ void WAVDecoder::reset() {
     this->state_ = State::RIFF_TAG;
     this->buf_len_ = 0;
     this->buf_needed_ = 4;
+    this->frame_buf_len_ = 0;
     this->bytes_per_input_sample_ = 0;
     this->bytes_per_output_sample_ = 0;
 }
@@ -194,6 +212,7 @@ WAVDecoderResult WAVDecoder::decode(const uint8_t* input, size_t input_len, uint
                                     size_t output_size_bytes, size_t& bytes_consumed,
                                     size_t& samples_decoded) {
     samples_decoded = 0;
+    bytes_consumed = 0;
 
     if (input == nullptr && input_len > 0) {
         return WAV_DECODER_WARNING_INVALID_INPUT;
@@ -210,6 +229,13 @@ WAVDecoderResult WAVDecoder::decode(const uint8_t* input, size_t input_len, uint
         if (this->num_channels_ == 0 || this->sample_rate_ == 0) {
             this->state_ = State::ERROR;
             return WAV_DECODER_ERROR_FAILED;
+        }
+
+        // A frame split across calls is completed in frame_buf_, a fixed
+        // MAX_CHANNELS * 4 bytes, so more channels than that cannot be supported.
+        if (this->num_channels_ > MAX_CHANNELS) {
+            this->state_ = State::ERROR;
+            return WAV_DECODER_ERROR_UNSUPPORTED;
         }
 
         // Set up decode state
@@ -252,8 +278,9 @@ WAVDecoderResult WAVDecoder::decode(const uint8_t* input, size_t input_len, uint
                 return WAV_DECODER_ERROR_UNSUPPORTED;
         }
 
-        // Reset buf_ for audio sample accumulation
+        // Start audio decoding with an empty partial-frame buffer.
         this->buf_len_ = 0;
+        this->frame_buf_len_ = 0;
         return WAV_DECODER_HEADER_READY;
     }
 
@@ -267,97 +294,81 @@ WAVDecoderResult WAVDecoder::decode(const uint8_t* input, size_t input_len, uint
         this->data_bytes_remaining_ = UINT32_MAX;
     }
 
-    // Null input with zero length: nothing to feed, return current status
+    // Output is always whole frames (one sample per channel). A frame spans
+    // num_channels_ samples; these are its width in input and in output bytes.
+    const size_t frame_input_bytes =
+        static_cast<size_t>(this->num_channels_) * this->bytes_per_input_sample_;
+    const size_t frame_output_bytes =
+        static_cast<size_t>(this->num_channels_) * this->bytes_per_output_sample_;
+
+    // End of stream: the data chunk is fully consumed. Any bytes left in frame_buf_
+    // are a truncated final frame (malformed); discard them. An unknown-length
+    // stream keeps data_bytes_remaining_ at UINT32_MAX, so this never trips for it.
     if (input == nullptr) {
-        if (this->data_bytes_remaining_ == 0 && this->buf_len_ == 0) {
+        if (this->data_bytes_remaining_ == 0) {
+            this->frame_buf_len_ = 0;
             return WAV_DECODER_END_OF_STREAM;
         }
         return WAV_DECODER_NEED_MORE_DATA;
     }
-
-    // End of stream: no data remaining (discard any partial sample in buf_)
-    if (this->data_bytes_remaining_ == 0 && this->buf_len_ == 0) {
+    if (this->data_bytes_remaining_ == 0) {
+        this->frame_buf_len_ = 0;
         return WAV_DECODER_END_OF_STREAM;
     }
 
-    if (output == nullptr || output_size_bytes < this->bytes_per_output_sample_) {
+    // The output buffer must hold at least one whole frame.
+    if (output == nullptr || output_size_bytes < frame_output_bytes) {
         return WAV_DECODER_WARNING_OUTPUT_TOO_SMALL;
     }
 
-    WAVAudioFormat fmt = this->get_audio_format();
+    const WAVAudioFormat fmt = this->get_audio_format();
 
-    // Step 1: Complete any partial sample buffered from a previous call.
-    // bytes_per_input_sample_ is validated to at most sizeof(buf_) when the
-    // header completes; the explicit sizeof bound keeps the accumulation
-    // overflow-free even if that state were ever corrupted (and makes the
-    // invariant visible to static analysis).
-    if (this->buf_len_ > 0) {
-        while (this->buf_len_ < this->bytes_per_input_sample_ &&
-               this->buf_len_ < sizeof(this->buf_) && bytes_consumed < input_len &&
+    // Step 1: complete a frame left partially buffered by a previous call (a chunk,
+    // or a ring-buffer region, that ended partway through a frame). bytes_per_input
+    // _sample_ * num_channels_ <= sizeof(frame_buf_), so the fill is overflow-free.
+    if (this->frame_buf_len_ > 0) {
+        while (this->frame_buf_len_ < frame_input_bytes && bytes_consumed < input_len &&
                this->data_bytes_remaining_ > 0) {
-            this->buf_[this->buf_len_++] = input[bytes_consumed++];
+            this->frame_buf_[this->frame_buf_len_++] = input[bytes_consumed++];
             --this->data_bytes_remaining_;
         }
-        if (this->buf_len_ < this->bytes_per_input_sample_) {
-            if (this->data_bytes_remaining_ == 0) {
-                this->buf_len_ = 0;
-                return WAV_DECODER_END_OF_STREAM;
-            }
-            return WAV_DECODER_NEED_MORE_DATA;
+        if (this->frame_buf_len_ == frame_input_bytes) {
+            write_frames(fmt, this->num_channels_, this->bytes_per_input_sample_,
+                         this->bytes_per_output_sample_, this->frame_buf_, output, 1);
+            this->frame_buf_len_ = 0;
+            samples_decoded += this->num_channels_;
         }
-        convert_sample(fmt, this->bytes_per_input_sample_, this->buf_, output);
-        this->buf_len_ = 0;
-        ++samples_decoded;
+        // If still partial, the input ran out mid-frame; Step 2 then finds nothing.
     }
 
-    // Step 2: Bulk-process complete samples directly from input
+    // Step 2: convert as many whole frames as the remaining input, the remaining
+    // output room and the remaining data allow, straight from the input in one run.
     {
-        // Compute max samples we can process given input, output, and data constraints
-        size_t input_avail = (input_len - bytes_consumed) / this->bytes_per_input_sample_;
-        size_t output_avail =
-            (output_size_bytes - samples_decoded * this->bytes_per_output_sample_) /
-            this->bytes_per_output_sample_;
-        size_t data_avail = this->data_bytes_remaining_ / this->bytes_per_input_sample_;
-        size_t count = std::min({input_avail, output_avail, data_avail});
-
-        if (count > 0 && fmt == WAV_FORMAT_PCM && this->bytes_per_input_sample_ > 1) {
-            // PCM >= 16-bit: single memcpy for the entire run
-            size_t total_bytes = count * this->bytes_per_input_sample_;
-            memcpy(output + samples_decoded * this->bytes_per_output_sample_,
-                   input + bytes_consumed, total_bytes);
-            bytes_consumed += total_bytes;
-            this->data_bytes_remaining_ -= static_cast<uint32_t>(total_bytes);
-            samples_decoded += count;
-        } else if (count > 0 && fmt == WAV_FORMAT_PCM) {
-            // PCM 8-bit unsigned->signed: batch XOR loop without per-sample function call.
-            // This is the only place 8-bit PCM is converted; convert_sample() does not.
-            const uint8_t* src = input + bytes_consumed;
-            uint8_t* dst = output + samples_decoded * this->bytes_per_output_sample_;
-            for (size_t i = 0; i < count; ++i) {
-                dst[i] = src[i] ^ PCM8_SIGN_BIT;
-            }
-            bytes_consumed += count;
-            this->data_bytes_remaining_ -= static_cast<uint32_t>(count);
-            samples_decoded += count;
-        } else {
-            // A-law, mu-law, IEEE float: per-sample conversion
-            for (size_t i = 0; i < count; ++i) {
-                convert_sample(fmt, this->bytes_per_input_sample_, input + bytes_consumed,
-                               output + samples_decoded * this->bytes_per_output_sample_);
-                bytes_consumed += this->bytes_per_input_sample_;
-                this->data_bytes_remaining_ -= this->bytes_per_input_sample_;
-                ++samples_decoded;
-            }
+        const size_t out_used = samples_decoded * this->bytes_per_output_sample_;
+        const size_t frames =
+            std::min({(input_len - bytes_consumed) / frame_input_bytes,
+                      (output_size_bytes - out_used) / frame_output_bytes,
+                      static_cast<size_t>(this->data_bytes_remaining_) / frame_input_bytes});
+        if (frames > 0) {
+            write_frames(fmt, this->num_channels_, this->bytes_per_input_sample_,
+                         this->bytes_per_output_sample_, input + bytes_consumed, output + out_used,
+                         frames);
+            const size_t run_bytes = frames * frame_input_bytes;
+            bytes_consumed += run_bytes;
+            this->data_bytes_remaining_ -= static_cast<uint32_t>(run_bytes);
+            samples_decoded += frames * this->num_channels_;
         }
     }
 
-    // Step 3: Buffer any trailing partial sample for the next call
-    if (samples_decoded * this->bytes_per_output_sample_ + this->bytes_per_output_sample_ <=
-            output_size_bytes &&
-        this->data_bytes_remaining_ > 0 && bytes_consumed < input_len) {
-        while (bytes_consumed < input_len && this->buf_len_ < this->bytes_per_input_sample_ &&
-               this->buf_len_ < sizeof(this->buf_) && this->data_bytes_remaining_ > 0) {
-            this->buf_[this->buf_len_++] = input[bytes_consumed++];
+    // Step 3: when output still has room (so any leftover input is a sub-frame
+    // remainder, not whole frames held back by a full buffer), buffer that
+    // remainder so every data byte handed in is consumed. The caller then always
+    // advances by bytes_consumed, even when a frame straddles a chunk boundary.
+    if (output_size_bytes - samples_decoded * this->bytes_per_output_sample_ >=
+        frame_output_bytes) {
+        while (bytes_consumed < input_len && this->frame_buf_len_ < frame_input_bytes &&
+               this->data_bytes_remaining_ > 0) {
+            this->frame_buf_[this->frame_buf_len_++] = input[bytes_consumed++];
             --this->data_bytes_remaining_;
         }
     }
@@ -366,10 +377,12 @@ WAVDecoderResult WAVDecoder::decode(const uint8_t* input, size_t input_len, uint
         return WAV_DECODER_SUCCESS;
     }
 
-    if (this->data_bytes_remaining_ == 0 && this->buf_len_ == 0) {
+    // Nothing emitted: the data chunk just ended (end-of-stream, discarding any
+    // truncated remainder), or a split frame is still accumulating in frame_buf_.
+    if (this->data_bytes_remaining_ == 0) {
+        this->frame_buf_len_ = 0;
         return WAV_DECODER_END_OF_STREAM;
     }
-
     return WAV_DECODER_NEED_MORE_DATA;
 }
 
