@@ -954,13 +954,14 @@ static size_t make_wav(uint16_t fmt, uint16_t channels, uint16_t bits, const uin
 }
 
 // Drive decode() over `wav`: header phase, then audio. The output buffer holds
-// out_frames frames. Input is revealed `reveal` bytes per step (reveal >= wav_len
-// means the whole buffer at once), retaining any unconsumed remainder across
-// calls. Appends decoded output into result[] (>= MAX_RESULT_BYTES) and returns
-// its length; sets ok=false if any call broke the whole-frame or fit invariants.
+// out_frames frames; frame_in is num_channels * bytes_per_input_sample. Input is
+// revealed `reveal` bytes per step (reveal >= wav_len means the whole buffer at
+// once), retaining any unconsumed remainder across calls. Appends decoded output
+// into result[] (>= MAX_RESULT_BYTES) and returns its length; sets ok=false if
+// any call broke the whole-frame, consumption, fit or bound invariants.
 static size_t streamed_decode(const uint8_t* wav, size_t wav_len, uint16_t channels,
-                              size_t out_bps, size_t out_frames, size_t reveal, uint8_t* result,
-                              bool& ok) {
+                              size_t out_bps, size_t frame_in, size_t out_frames, size_t reveal,
+                              uint8_t* result, bool& ok) {
     ok = true;
     WAVDecoder dec;
     const size_t ch = channels;
@@ -993,17 +994,33 @@ static size_t streamed_decode(const uint8_t* wav, size_t wav_len, uint16_t chann
             header_ready = true;
             continue;
         }
-        if (header_ready && decoded > 0) {
-            if (decoded % ch != 0) {  // must be a whole number of frames
+        if (header_ready) {
+            // Audio phase: every call consumes a whole number of frames, and only
+            // SUCCESS produces output (NEED_MORE_DATA/END_OF_STREAM write nothing).
+            if (consumed % frame_in != 0) {
                 ok = false;
                 return result_len;
             }
-            if (decoded > out_frames * ch) {  // must fit the buffer
+            if (r != WAV_DECODER_SUCCESS && decoded != 0) {
                 ok = false;
                 return result_len;
             }
-            memcpy(result + result_len, out_buf, decoded * out_bps);
-            result_len += decoded * out_bps;
+            if (decoded > 0) {
+                if (decoded % ch != 0) {  // must be a whole number of frames
+                    ok = false;
+                    return result_len;
+                }
+                if (decoded > out_frames * ch) {  // must fit the output buffer
+                    ok = false;
+                    return result_len;
+                }
+                if (result_len + decoded * out_bps > MAX_RESULT_BYTES) {  // over-production guard
+                    ok = false;
+                    return result_len;
+                }
+                memcpy(result + result_len, out_buf, decoded * out_bps);
+                result_len += decoded * out_bps;
+            }
         }
         if (r == WAV_DECODER_END_OF_STREAM) {
             break;
@@ -1066,8 +1083,8 @@ static bool run_small_buffer_case(const FormatCase& tc, size_t audio_frames, siz
     // Reference: one call, a buffer that holds every frame, whole input.
     uint8_t ref[MAX_RESULT_BYTES];
     bool ok = false;
-    const size_t ref_len =
-        streamed_decode(wav, wav_len, tc.channels, out_bps, whole_frames + 1, wav_len, ref, ok);
+    const size_t ref_len = streamed_decode(wav, wav_len, tc.channels, out_bps, frame_in,
+                                           whole_frames + 1, wav_len, ref, ok);
     if (!ok) {
         fprintf(stderr, "  FAIL: %s%s reference decode invariant\n", tc.name, tag);
         return false;
@@ -1086,7 +1103,7 @@ static bool run_small_buffer_case(const FormatCase& tc, size_t audio_frames, siz
             uint8_t cur[MAX_RESULT_BYTES];
             bool ok2 = false;
             const size_t cur_len =
-                streamed_decode(wav, wav_len, tc.channels, out_bps, cap, reveal, cur, ok2);
+                streamed_decode(wav, wav_len, tc.channels, out_bps, frame_in, cap, reveal, cur, ok2);
             if (!ok2) {
                 fprintf(stderr, "  FAIL: %s%s cap=%zu reveal=%zu whole-frame/fit invariant\n",
                         tc.name, tag, cap, reveal);
@@ -1136,6 +1153,62 @@ static bool test_small_buffer_unknown_length() {
         if (!run_small_buffer_case(tc, FRAMES_PER_CASE, 0, /*sentinel=*/true)) {
             return false;
         }
+    }
+    return true;
+}
+
+// An output buffer smaller than one frame is rejected (consuming nothing),
+// while a buffer of exactly one frame decodes exactly one frame. Guards against
+// a regression to the old one-sample minimum, which would silently return
+// NEED_MORE_DATA on a sub-frame buffer and spin a per-sample-sized caller.
+static bool test_output_too_small_rejects_below_one_frame() {
+    const uint16_t channels = 2;        // stereo 16-bit: one frame is 4 output bytes
+    const size_t frame_bytes = 4;
+    uint8_t audio[8];                   // two frames
+    for (size_t i = 0; i < sizeof(audio); ++i) {
+        audio[i] = static_cast<uint8_t>(i & 0xFFU);
+    }
+    uint8_t wav[MAX_WAV_BYTES];
+    const size_t wav_len = make_wav(WAV_FORMAT_PCM, channels, 16, audio, sizeof(audio), false, wav);
+
+    WAVDecoder decoder;
+    size_t pos = 0;
+    WAVDecoderResult result = WAV_DECODER_NEED_MORE_DATA;
+    while (pos < wav_len && result == WAV_DECODER_NEED_MORE_DATA) {
+        size_t consumed = 0;
+        size_t decoded = 0;
+        result = decoder.decode(wav + pos, wav_len - pos, nullptr, 0, consumed, decoded);
+        pos += consumed;
+    }
+    CHECK(result == WAV_DECODER_HEADER_READY, "header ready");
+
+    uint8_t output[8];
+    // Buffers of 1..3 bytes are below one 4-byte frame: rejected, nothing consumed.
+    for (size_t too_small = 1; too_small < frame_bytes; ++too_small) {
+        size_t consumed = 1;  // poison: must be overwritten with 0
+        size_t decoded = 1;
+        result = decoder.decode(wav + pos, wav_len - pos, output, too_small, consumed, decoded);
+        CHECK(result == WAV_DECODER_WARNING_OUTPUT_TOO_SMALL, "sub-frame buffer rejected");
+        CHECK(consumed == 0, "sub-frame buffer consumes nothing");
+        CHECK(decoded == 0, "sub-frame buffer decodes nothing");
+    }
+    // A null output buffer is rejected the same way.
+    {
+        size_t consumed = 1;
+        size_t decoded = 1;
+        result = decoder.decode(wav + pos, wav_len - pos, nullptr, frame_bytes, consumed, decoded);
+        CHECK(result == WAV_DECODER_WARNING_OUTPUT_TOO_SMALL, "null output rejected");
+        CHECK(consumed == 0, "null output consumes nothing");
+        CHECK(decoded == 0, "null output decodes nothing");
+    }
+    // Exactly one frame of room decodes exactly one frame.
+    {
+        size_t consumed = 0;
+        size_t decoded = 0;
+        result = decoder.decode(wav + pos, wav_len - pos, output, frame_bytes, consumed, decoded);
+        CHECK(result == WAV_DECODER_SUCCESS, "one-frame buffer decodes");
+        CHECK(decoded == channels, "exactly one frame decoded");
+        CHECK(consumed == frame_bytes, "one frame of input consumed");
     }
     return true;
 }
@@ -1191,6 +1264,7 @@ int main() {
     RUN_TEST(test_small_buffer_all_formats);
     RUN_TEST(test_small_buffer_partial_final_frame);
     RUN_TEST(test_small_buffer_unknown_length);
+    RUN_TEST(test_output_too_small_rejects_below_one_frame);
 
     printf("\n%d/%d tests passed\n", tests_passed, tests_run);
     return tests_passed == tests_run ? EXIT_SUCCESS : EXIT_FAILURE;
