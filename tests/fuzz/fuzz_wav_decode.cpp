@@ -18,10 +18,10 @@
 // knob is therefore a single replay bit. The interesting per-call dimensions
 // are instead the INPUT chunk size and the OUTPUT buffer size, both of which the
 // caller owns and both of which the harness varies on every decode():
-//   - small input chunks split a single sample across calls, exercising the
-//     4-byte partial-sample accumulator (buf_);
-//   - small output buffers cap how many samples fit, exercising the output-avail
-//     clamp and the multi-call drain of one input chunk.
+//   - small input chunks split a frame across calls, exercising the internal
+//     partial-frame buffer that completes the frame on a later call;
+//   - small output buffers cap how many whole frames fit, exercising the
+//     whole-frame output clamp and the multi-call drain of one input chunk.
 // These control bytes are consumed from the TAIL of the input (via
 // FuzzedDataProvider) so the front stays an intact WAV payload, while a small
 // set of Tier 1 structural invariants is asserted on every decode (see the
@@ -90,38 +90,41 @@ static size_t ctrl_to_size(uint8_t b) {
 
 static void run_decode_pass(WAVDecoder& decoder, const std::vector<uint8_t>& payload,
                             const std::vector<uint8_t>& ctrl) {
-    size_t offset = 0;
+    size_t offset = 0;    // bytes the decoder has consumed
+    size_t supplied = 0;  // bytes revealed to the decoder so far
     size_t ctrl_idx = 0;
     size_t iterations = 0;
 
-    // A consuming iteration advances `offset` by >= 1 byte, so payload size bounds
-    // those. One extra non-advancing iteration can occur per consuming one: when a
-    // prior call left a sample buffered exactly full, the next decode() flushes it
-    // (decoded > 0, consumed == 0) before processing new input. The *2 covers that
-    // pairing; the constant covers header staging. Either way iterations is finite.
+    // `supplied` grows by at least one byte per iteration until the whole payload
+    // is revealed, and `offset` only advances on consumption, so the loop is
+    // finite; the cap is a safety net. The multiplier and constant leave margin
+    // for header staging.
     const size_t max_iterations = payload.size() * 2 + 4096;
 
     while (offset < payload.size() && iterations < max_iterations) {
         ++iterations;
 
-        // Derive an input chunk size from the next control byte (1..~8 KiB). Small
-        // chunks split header fields and 24/32-bit samples across calls, forcing
-        // the partial accumulator; large chunks drive the bulk decode path.
+        // Reveal up to one control-byte's worth of new input (1..~8 KiB). Small
+        // reveals end a window partway through a frame, so the decoder buffers the
+        // split frame and completes it on a later call; large reveals drive the bulk
+        // path. The window handed to decode() is [offset, supplied). Any unconsumed
+        // remainder is retained, though with internal buffering there rarely is one.
         const uint8_t cs_byte = ctrl[ctrl_idx++ % ctrl.size()];
-        size_t chunk_size = ctrl_to_size(cs_byte);
-        if (chunk_size > payload.size() - offset) {
-            chunk_size = payload.size() - offset;
-        }
+        const size_t reveal = ctrl_to_size(cs_byte);
+        supplied += (reveal > payload.size() - supplied) ? (payload.size() - supplied) : reveal;
+        const size_t chunk_size = supplied - offset;
 
         // Derive an output buffer size from the next control byte, but never below
-        // one full output sample once the header is known, so the decode always
-        // makes forward progress (the null/too-small guard is covered separately in
-        // the standalone torture battery). Allocated exactly so an over-write lands
-        // in ASan's red zone.
+        // one full output frame (num_channels * bytes_per_output_sample) once the
+        // header is known, so the decode always makes forward progress (the
+        // null/too-small guard is covered separately in the standalone torture
+        // battery). Allocated exactly so an over-write lands in ASan's red zone.
         const uint8_t os_byte = ctrl[ctrl_idx++ % ctrl.size()];
         size_t out_size = ctrl_to_size(os_byte);
         const size_t min_out =
-            decoder.is_header_ready() ? decoder.get_bytes_per_output_sample() : 1;
+            decoder.is_header_ready()
+                ? static_cast<size_t>(decoder.get_channels()) * decoder.get_bytes_per_output_sample()
+                : 1;
         if (out_size < min_out) {
             out_size = min_out;
         }
@@ -150,7 +153,8 @@ static void run_decode_pass(WAVDecoder& decoder, const std::vector<uint8_t>& pay
             // A valid header always resolves a positive channel count, a positive
             // sample rate, and a recognized format. The decoder errors out
             // otherwise rather than reporting the header ready.
-            if (decoder.get_channels() == 0 || decoder.get_sample_rate() == 0) {
+            const size_t channels = decoder.get_channels();
+            if (channels == 0 || decoder.get_sample_rate() == 0) {
                 std::abort();
             }
             if (decoder.get_audio_format() == micro_wav::WAV_FORMAT_UNKNOWN) {
@@ -162,6 +166,36 @@ static void run_decode_pass(WAVDecoder& decoder, const std::vector<uint8_t>& pay
             // a decoder bug can't overflow the product and slip past the check.
             if (decoded > out_size / bps) {
                 std::abort();
+            }
+            // Whole-frame output: the sample count written must be a multiple of
+            // the channel count on every call.
+            if (decoded % channels != 0) {
+                std::abort();
+            }
+            // Fill rule: SUCCESS yields at least one whole frame; NEED_MORE_DATA
+            // never leaves output pending (it writes nothing).
+            if (result == micro_wav::WAV_DECODER_SUCCESS && decoded < channels) {
+                std::abort();
+            }
+            if (result == micro_wav::WAV_DECODER_NEED_MORE_DATA && decoded != 0) {
+                std::abort();
+            }
+            // Ring guarantee: when the output buffer still has room for another
+            // whole frame and the data chunk still holds at least one more frame,
+            // the call must consume the entire window -- it must not leave a
+            // sub-frame remainder for the caller to realign across a chunk boundary
+            // (e.g. a ring-buffer wrap). A-law/mu-law take 1 input byte per sample;
+            // every other format's input sample width equals its output width.
+            if (result == micro_wav::WAV_DECODER_SUCCESS ||
+                result == micro_wav::WAV_DECODER_NEED_MORE_DATA) {
+                const bool alaw = decoder.get_audio_format() == micro_wav::WAV_FORMAT_ALAW ||
+                                  decoder.get_audio_format() == micro_wav::WAV_FORMAT_MULAW;
+                const size_t frame_in = channels * (alaw ? 1 : bps);
+                const bool output_has_room = decoded * bps + channels * bps <= out_size;
+                const bool data_has_frame = decoder.get_bytes_remaining() >= frame_in;
+                if (output_has_room && data_has_frame && consumed != chunk_size) {
+                    std::abort();
+                }
             }
         }
         // SUCCESS must mean at least one sample was produced.
@@ -177,9 +211,12 @@ static void run_decode_pass(WAVDecoder& decoder, const std::vector<uint8_t>& pay
         if (result < 0) {
             break;  // unrecoverable header/format error
         }
-        // Forward-progress guarantee: if nothing was consumed and nothing was
-        // produced, bail out instead of spinning.
-        if (consumed == 0 && decoded == 0) {
+        // Forward-progress guarantee: once the whole payload is revealed and a
+        // call still makes no progress (a trailing sub-frame remainder, or an
+        // unknown-length stream the caller stops feeding), bail out instead of
+        // spinning. While input remains to reveal, keep going so the retained
+        // remainder is completed by a later call.
+        if (supplied == payload.size() && consumed == 0 && decoded == 0) {
             break;
         }
     }
@@ -473,11 +510,11 @@ int main(int argc, char** argv) {
             r = decoder.decode(w.data() + off, w.size() - off, &one_byte, 0, ate, decoded);
             consumed += ate;
         }
-        // Output buffer too small for one sample.
+        // Output buffer too small for one frame.
         decoder.decode(w.data() + consumed, w.size() - consumed, &one_byte, 0, consumed, decoded);
-        // Null input with a non-zero length: invalid-input guard. decode() returns
-        // early here without writing bytes_consumed, so reset first rather than
-        // carry a stale value.
+        // Null input with a non-zero length: invalid-input guard. decode() zeroes
+        // bytes_consumed before this early return, so a caller never advances by a
+        // stale value.
         consumed = 0;
         decoded = 0;
         decoder.decode(nullptr, 4, &one_byte, sizeof(one_byte), consumed, decoded);

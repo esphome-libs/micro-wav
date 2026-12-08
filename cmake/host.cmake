@@ -41,14 +41,21 @@ function(wav_configure_host TARGET SOURCE_DIR)
     # builds. The WAV decoder is UBSan-clean (unsigned shifts, bounded integer
     # math, clamped float->int), so all checks stay on with no suppressions.
     # Sanitizers must instrument both compile and link, so apply to both.
+    #
+    # -fno-sanitize-recover=undefined makes every UBSan finding abort instead of
+    # printing and continuing: by default UBSan recovers and the process still
+    # exits 0, so ctest would report a pass even when a check fired. Mirrors the
+    # fuzz harness's -fno-sanitize-recover=all.
     if(ENABLE_SANITIZERS)
         target_compile_options(${TARGET} PRIVATE
             -fsanitize=address,undefined
+            -fno-sanitize-recover=undefined
             -fno-omit-frame-pointer
             -g
         )
         target_link_options(${TARGET} PRIVATE
             -fsanitize=address,undefined
+            -fno-sanitize-recover=undefined
         )
     endif()
 
