@@ -101,9 +101,12 @@ the leftover bytes are buffered internally and the frame is completed on a later
 call, so the caller only advances by `bytes_consumed` and never has to realign a
 frame that straddles a chunk (for example at the wrap of a ring buffer). Because
 that internal buffer is a fixed size, streams with more than 32 channels are
-rejected with `WAV_DECODER_ERROR_UNSUPPORTED` when the header completes. An error
-consumes no input, so a loop must break on it rather than spin. A trailing
-partial frame at the end of the data chunk is discarded.
+rejected with `WAV_DECODER_ERROR_UNSUPPORTED` when the header completes. Stop on
+a negative result, advancing by `bytes_consumed` first as on any call (a rejected
+header still reports the bytes it read); only
+`WAV_DECODER_WARNING_OUTPUT_TOO_SMALL` consumes nothing, so a loop that retries it
+without a larger buffer would spin. A trailing partial frame at the end of the
+data chunk is discarded.
 
 ## API Reference
 
