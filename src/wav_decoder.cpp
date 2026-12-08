@@ -190,6 +190,7 @@ WAVDecoderResult WAVDecoder::decode(const uint8_t* input, size_t input_len, uint
                                     size_t output_size_bytes, size_t& bytes_consumed,
                                     size_t& samples_decoded) {
     samples_decoded = 0;
+    bytes_consumed = 0;
 
     if (input == nullptr && input_len > 0) {
         return WAV_DECODER_WARNING_INVALID_INPUT;
@@ -248,7 +249,8 @@ WAVDecoderResult WAVDecoder::decode(const uint8_t* input, size_t input_len, uint
                 return WAV_DECODER_ERROR_UNSUPPORTED;
         }
 
-        // Reset buf_ for audio sample accumulation
+        // Clear any leftover header-parser bytes; audio decoding keeps no
+        // accumulator (it emits only whole frames straight from the input).
         this->buf_len_ = 0;
         return WAV_DECODER_HEADER_READY;
     }
