@@ -112,7 +112,10 @@ them again with more data), so a frame split across reads is never dropped and
 no partial frame is ever emitted. A buffer that already holds whole frames
 never leaves a remainder, so a caller that reads frame-aligned chunks can drop
 the `memmove`. An error consumes no input, so a loop must break on it rather
-than spin.
+than spin. The `input` buffer must hold at least one input frame
+(`get_channels()` samples at the source bit depth) so a frame split across
+reads can accumulate; 512 bytes is ample for mono and stereo, but size it up
+for high channel counts.
 
 ## API Reference
 
