@@ -91,27 +91,29 @@ static size_t ctrl_to_size(uint8_t b) {
 
 static void run_decode_pass(WAVDecoder& decoder, const std::vector<uint8_t>& payload,
                             const std::vector<uint8_t>& ctrl) {
-    size_t offset = 0;
+    size_t offset = 0;    // bytes the decoder has consumed
+    size_t supplied = 0;  // bytes revealed to the decoder so far
     size_t ctrl_idx = 0;
     size_t iterations = 0;
 
-    // Every decode() either advances `offset` (consumes input) or trips the
-    // forward-progress guard below, which breaks the loop, so payload size bounds
-    // the iteration count. The generous multiplier and constant leave margin for
-    // header staging. Either way iterations is finite.
+    // `supplied` grows by at least one byte per iteration until the whole payload
+    // is revealed, and `offset` only advances on consumption, so the loop is
+    // finite; the cap is a safety net. The multiplier and constant leave margin
+    // for header staging.
     const size_t max_iterations = payload.size() * 2 + 4096;
 
     while (offset < payload.size() && iterations < max_iterations) {
         ++iterations;
 
-        // Derive an input chunk size from the next control byte (1..~8 KiB). Small
-        // chunks split header fields and 24/32-bit samples across calls, forcing
-        // the partial accumulator; large chunks drive the bulk decode path.
+        // Reveal up to one control-byte's worth of new input (1..~8 KiB) while
+        // retaining any unconsumed remainder from the previous call, so a sub-frame
+        // remainder is re-presented with more bytes on the next call -- exercising
+        // the retain-the-remainder path. The window handed to decode() is
+        // [offset, supplied); large reveals drive the bulk path.
         const uint8_t cs_byte = ctrl[ctrl_idx++ % ctrl.size()];
-        size_t chunk_size = ctrl_to_size(cs_byte);
-        if (chunk_size > payload.size() - offset) {
-            chunk_size = payload.size() - offset;
-        }
+        const size_t reveal = ctrl_to_size(cs_byte);
+        supplied += (reveal > payload.size() - supplied) ? (payload.size() - supplied) : reveal;
+        const size_t chunk_size = supplied - offset;
 
         // Derive an output buffer size from the next control byte, but never below
         // one full output frame (num_channels * bytes_per_output_sample) once the
@@ -179,6 +181,20 @@ static void run_decode_pass(WAVDecoder& decoder, const std::vector<uint8_t>& pay
             if (result == micro_wav::WAV_DECODER_NEED_MORE_DATA && decoded != 0) {
                 std::abort();
             }
+            // In the audio phase, consumption is exactly the whole frames written:
+            // decoded/channels frames of bytes_per_input_sample each. decoded > 0
+            // excludes the HEADER_READY call, which consumes header bytes with
+            // nothing decoded. A-law/mu-law expand 1 input byte to a 2-byte sample;
+            // every other format's input sample width equals its output width.
+            if (decoded > 0) {
+                const micro_wav::WAVAudioFormat fmt = decoder.get_audio_format();
+                const size_t in_bps =
+                    (fmt == micro_wav::WAV_FORMAT_ALAW || fmt == micro_wav::WAV_FORMAT_MULAW) ? 1
+                                                                                              : bps;
+                if (consumed != decoded * in_bps) {
+                    std::abort();
+                }
+            }
         }
         // SUCCESS must mean at least one sample was produced.
         if (result == micro_wav::WAV_DECODER_SUCCESS && decoded == 0) {
@@ -193,9 +209,12 @@ static void run_decode_pass(WAVDecoder& decoder, const std::vector<uint8_t>& pay
         if (result < 0) {
             break;  // unrecoverable header/format error
         }
-        // Forward-progress guarantee: if nothing was consumed and nothing was
-        // produced, bail out instead of spinning.
-        if (consumed == 0 && decoded == 0) {
+        // Forward-progress guarantee: once the whole payload is revealed and a
+        // call still makes no progress (a trailing sub-frame remainder, or an
+        // unknown-length stream the caller stops feeding), bail out instead of
+        // spinning. While input remains to reveal, keep going so the retained
+        // remainder is completed by a later call.
+        if (supplied == payload.size() && consumed == 0 && decoded == 0) {
             break;
         }
     }
