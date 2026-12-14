@@ -74,4 +74,4 @@ G.711 A-law/mu-law (decoded to 16-bit PCM), and IEEE float 32-bit (decoded to
 - Google C++ base style (clang-format), 4-space indent, 100-char column limit
 - Private members suffixed with `_`
 - No exceptions, no STL containers; enum return codes, raw arrays, bit-shifting for endianness
-- Strict warnings: `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion`
+- Strict warnings: `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion`, host build only. The ESP-IDF component adds no warning flags, because IDF's `-Werror` would make them fatal in consumers' builds.
